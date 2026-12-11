@@ -38,6 +38,8 @@ public interface IOperationService
     IReadOnlyList<QueuedOperation> Queue { get; }
     /// <summary>An entry of the queue waits its turn: something starts without being asked again.</summary>
     bool Pending { get; }
+    /// <summary>Nothing runs in this process and no entry of the queue waits its turn.</summary>
+    bool Idle { get; }
     /// <summary>
     /// Starts <paramref name="request"/> when nothing runs and nothing waits its turn before it, and queues it to start
     /// after them otherwise. A request queued already, and not held, is not queued again.

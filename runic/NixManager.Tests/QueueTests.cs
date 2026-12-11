@@ -279,4 +279,46 @@ public sealed class QueueTests : IDisposable
         // On the next boot the new kernel starts anyway.
         await Assert.That(ChangeRules.QueuedApplyProblem(Review("test", "6.1", "6.2"), "test", Followups.Boot)).IsNull();
     }
+
+    [Test]
+    public async Task Idle_stays_false_while_a_queued_operation_transitions_to_running()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var service = new OperationService(Config, new FakeRunner(async (_, _, token) =>
+        {
+            await gate.Task.WaitAsync(token);
+            return new CommandResult(0, "", "");
+        }), new FakeUpdates(new UpdateReport { CheckedAt = "" }));
+
+        await Assert.That(service.Idle).IsTrue();
+        service.Submit(Build(Scopes.Home));
+        service.Submit(Clean);
+        await Assert.That(service.Idle).IsFalse();
+
+        // Poll Idle concurrently across the hand-off from queue to running operation.
+        var sawFalseIdle = false;
+        using var polling = new CancellationTokenSource();
+        var observer = Task.Run(() =>
+        {
+            while (!polling.IsCancellationRequested)
+            {
+                if (service.Idle && service.History().Any(op => op.Status == OperationStatuses.Running))
+                    sawFalseIdle = true;
+            }
+        });
+        try
+        {
+            gate.SetResult();
+            await service.IdleAsync();
+        }
+        finally
+        {
+            polling.Cancel();
+            await observer;
+        }
+
+        await Assert.That(sawFalseIdle).IsFalse();
+        await Assert.That(service.Idle).IsTrue();
+        await Assert.That(Ran(service)).IsEqualTo("build:home:succeeded gc:home:succeeded");
+    }
 }

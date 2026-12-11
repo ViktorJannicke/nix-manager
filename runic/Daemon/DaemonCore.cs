@@ -253,7 +253,7 @@ public sealed class DaemonCore
             // A second operation is refused as a second process would be: with the operation lock's message. The
             // client starts the operation before its first await, so the check and the start are one step here.
             // Nothing starts ahead of what the queue waits to start, such as an application after preparing.
-            run = _service.Busy || _service.Pending
+            run = !_service.Idle
                 ? Task.FromException<Operation>(OperationStore.Busy())
                 // Only the command line's cancel request (Ctrl+C) stops the operation; one that goes away, such as with a
                 // dropped SSH session, leaves it running to its end.
@@ -349,12 +349,12 @@ public sealed class DaemonCore
                 if (item is DesktopStatusIconActivation { CommandId: TrayCommands.Quit }) break;
                 await HandleAsync(item);
                 // The queue goes on without the Window, as the running operation does.
-                if (!tray && !windows.IsOpen && !_service.Busy && !_service.Pending && _serving.IsEmpty) break;
+                if (!tray && !windows.IsOpen && _service.Idle && _serving.IsEmpty) break;
                 // A system switch leaves this service running (the switch may be its own operation); once nothing
                 // runs, no command line follows and no Window is open, the tray makes way for the installed one. The
                 // dashboard's "Restart now" does so with its Window open, which the next tray opens again.
                 var restart = item is RestartRequested;
-                if (tray && (restart || (item is (Ended or WindowClosed or ServeEnded) && !windows.IsOpen)) && !_service.Busy && !_service.Pending && _serving.IsEmpty
+                if (tray && (restart || (item is (Ended or WindowClosed or ServeEnded) && !windows.IsOpen)) && _service.Idle && _serving.IsEmpty
                     && _settings.Outdated?.Invoke() == true)
                 {
                     _log.WriteLine("A newer Nix Manager is installed; restarting the tray.");
@@ -583,7 +583,7 @@ public sealed class DaemonCore
     private async Task CheckAsync()
     {
         // Queued requests come first; the next check is due later.
-        if (_service.Busy || _service.Pending || _ending) return;
+        if (!_service.Idle || _ending) return;
         try
         {
             _checked = _clock.GetUtcNow();

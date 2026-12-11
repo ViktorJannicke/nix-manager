@@ -35,8 +35,26 @@ public static class PinRevalidation
     /// <summary>The path is the pin of a package with an updater.</summary>
     public static bool IsPinPath(string path) => PackageUpdater.Packages.Keys.Any(name => PinPath(name) == path);
 
-    /// <summary>The packages whose pins inherit a nixpkgs recipe, in the update check's order.</summary>
-    public static IEnumerable<string> Inherited() => PackageUpdater.Packages.Where(pair => pair.Value.Recipes.Count > 0).Select(pair => pair.Key);
+    /// <summary>
+    /// The packages whose pins inherit a nixpkgs recipe, ordered so any package another depends on is revalidated
+    /// before it, keeping the update check's order otherwise.
+    /// </summary>
+    public static IEnumerable<string> Inherited()
+    {
+        var inherited = PackageUpdater.Packages.Where(pair => pair.Value.Recipes.Count > 0).ToDictionary(pair => pair.Key, pair => pair.Value);
+        var ordered = new List<string>(inherited.Count);
+        var state = new Dictionary<string, int>(StringComparer.Ordinal);
+        void Visit(string name)
+        {
+            if (state.GetValueOrDefault(name) != 0 || !inherited.TryGetValue(name, out var source)) return;
+            state[name] = 1;
+            foreach (var dependency in source.DependsOn ?? []) Visit(dependency);
+            state[name] = 2;
+            ordered.Add(name);
+        }
+        foreach (var name in inherited.Keys) Visit(name);
+        return ordered;
+    }
 
     /// <summary>
     /// The locked revision of the flake's own <c>nixpkgs</c> input in <paramref name="lockText"/>, or null when the lock
