@@ -353,8 +353,11 @@ public sealed class PackageUpdaterTests : IDisposable
     {
         var opencode = Create("opencode");
         await opencode.Run();
-        await Assert.That(opencode.Calls.Single(c => c.AllowFailure == true && c.Argv[1] == "build").Label.English)
+        var opencodeHash = opencode.Calls.Single(c => c.AllowFailure == true && c.Argv[1] == "build");
+        await Assert.That(opencodeHash.Label.English)
             .IsEqualTo("Compute OpenCode node_modules hash (may take several minutes)");
+        await Assert.That(opencodeHash.Argv[^1])
+            .IsEqualTo($"let d = {PackageUpdater.CandidateExpression}; in if d ? bunDeps then d.bunDeps else d.node_modules");
         var pince = Create("pince");
         await pince.Run();
         await Assert.That(pince.Calls.Any(c => c.Argv[0] == "diff" || c.Label.English == "Inspect locked nixpkgs")).IsFalse();

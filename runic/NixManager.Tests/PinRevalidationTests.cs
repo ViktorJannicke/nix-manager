@@ -194,6 +194,8 @@ public sealed class PinRevalidationTests : IDisposable
             ["t3code"] = new("0.1.2-nightly.20261021.3473", "nightly", PinNix.OldRev),
         };
         await Assert.That(PinRevalidation.MismatchedPin(IssueLog, pins)).IsEqualTo("opencode");
+        // nixpkgs renamed OpenCode's fixed-output dependency derivation from node_modules to bun-deps.
+        await Assert.That(PinRevalidation.MismatchedPin(IssueLog.Replace("node_modules-2.1.2", "bun-deps-2.1.2", StringComparison.Ordinal), pins)).IsEqualTo("opencode");
         // The resolved (content-addressed) derivation has another store hash and the same name.
         await Assert.That(PinRevalidation.MismatchedPin(IssueLog.Replace("pviv3n1nlgjlkl9azkg3xj4qain7psqa", "i71kyrhl00000000000000000000000a", StringComparison.Ordinal), pins))
             .IsEqualTo("opencode");
@@ -205,6 +207,7 @@ public sealed class PinRevalidationTests : IDisposable
             .IsEqualTo("t3code");
         // nixpkgs' own OpenCode, another version, and other derivations are not the pin's.
         await Assert.That(PinRevalidation.MismatchedPin(IssueLog.Replace("node_modules-2.1.2", "node_modules-2.1.1", StringComparison.Ordinal), pins)).IsNull();
+        await Assert.That(PinRevalidation.MismatchedPin(IssueLog.Replace("node_modules-2.1.2", "bun-deps-2.1.1", StringComparison.Ordinal), pins)).IsNull();
         await Assert.That(PinRevalidation.MismatchedPin($"hash mismatch in fixed-output derivation '/nix/store/{new string('x', 32)}-source.drv':", pins)).IsNull();
         await Assert.That(PinRevalidation.MismatchedPin("error: build failed", pins)).IsNull();
 
@@ -397,5 +400,48 @@ public sealed class PinRevalidationTests : IDisposable
         await Assert.That(operation.Explanation!.Title.English).IsEqualTo("The opencode pin was validated against nixpkgs 02c087f, this build used 3ec6363");
         // The pin keeps its hashes; only revalidation changes them.
         await Assert.That(File.ReadAllText(PinFile)).IsEqualTo(OpenCodePin);
+    }
+
+    [Test]
+    public async Task Dependencies_are_revalidated_before_the_pins_that_wrap_them()
+    {
+        await Assert.That(PinRevalidation.Inherited().ToArray()).IsEquivalentTo(
+            ["opencode", "t3code"], TUnit.Assertions.Enums.CollectionOrdering.Matching);
+
+        Directory.CreateDirectory(Path.Combine(_flake, "pkgs/t3code"));
+        File.WriteAllText(Path.Combine(_flake, "pkgs/t3code/source.json"), $$"""
+            {
+              "version": "0.1.15",
+              "channel": "stable",
+              "srcHash": "sha256-src",
+              "nixpkgsRev": "{{PinNix.OldRev}}",
+              "pnpmHash": "sha256-old",
+              "cargoHash": "sha256-old"
+            }
+
+            """);
+        File.WriteAllText(Path.Combine(_flake, "pkgs/t3code/package.nix"), "{ prev, pin, forceOverride ? false }: prev.t3code\n");
+
+        var root = Paths.ReviewRoot(Config, "cccccccc");
+        string? opencodePinWhenT3Built = null;
+        var nix = new PinNix(_flake, _home) { NixpkgsVersion = "0.1.8" };
+        var runner = new FakeRunner((command, output, token) =>
+        {
+            if (command.Label.English == "Build t3code 0.1.15 before saving pin")
+                opencodePinWhenT3Built = File.ReadAllText(Path.Combine(root, "source/pkgs/opencode/source.json"));
+            return nix.Runner.RunAsync(command, output, token);
+        });
+        await using var service = Service(runner);
+
+        var built = await service.Start(Review("cccccccc")).Completion;
+
+        await Assert.That(built.Status).IsEqualTo(OperationStatuses.Succeeded).Because(built.Error?.English ?? "");
+        var review = ReviewStore.Get(Config, "cccccccc");
+        await Assert.That(review.Inputs!.Pins!.Select(p => p.Name).ToArray()).IsEquivalentTo(
+            ["opencode", "t3code"], TUnit.Assertions.Enums.CollectionOrdering.Matching);
+        await Assert.That(opencodePinWhenT3Built).IsNotNull();
+        var opencodePin = JsonNode.Parse(opencodePinWhenT3Built!)!;
+        await Assert.That(opencodePin["nixpkgsRev"]!.GetValue<string>()).IsEqualTo(PinNix.NewRev);
+        await Assert.That(opencodePin["nodeHash"]!.GetValue<string>()).IsEqualTo(PinNix.Hash);
     }
 }

@@ -140,7 +140,7 @@ public static class DashboardApplication
             await served.CancelAsync();
             await watch;
         }
-        if (service.Busy || service.Pending)
+        if (!service.Idle)
         {
             Console.Error.WriteLine("The dashboard closed; waiting for the running operation and the queue to finish. Press Ctrl+C to cancel the operation; the queue waits for the next start.");
             using (shutdown.Register(() => _ = service.StopAsync()))

@@ -24,8 +24,11 @@ namespace NixManager.Updates;
 /// Where a prebuilt release published outside GitHub is named. Its pin holds the version, the build ID its download
 /// URLs embed, and the download's hash per system; the recipe in the checkout names the URLs.
 /// </param>
+/// <param name="DependsOn">
+/// Other pinned packages that this package's build depends on, so their pins are revalidated before this one.
+/// </param>
 public sealed record PackageSource(string Owner, string Repo, string Prefix, IReadOnlyList<string> Recipes, IReadOnlyList<string> BlockedVersions, string? Npm = null,
-    IReadOnlyList<string>? FixedOutputs = null, bool Nightlies = false, ReleaseFeed? Feed = null)
+    IReadOnlyList<string>? FixedOutputs = null, bool Nightlies = false, ReleaseFeed? Feed = null, IReadOnlyList<string>? DependsOn = null)
 {
     /// <summary>The channels the pin can follow, stable first.</summary>
     public IReadOnlyList<string> Channels => Nightlies ? PackageChannels.All : [PackageChannels.Stable];
@@ -70,9 +73,10 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
     {
         ["t3code"] = new("pingdotgg", "t3code", "t3", ["package.nix", "unwrapped.nix", "resource-monitor.nix"], [],
             FixedOutputs: ["t3code-unwrapped-pnpm-deps.drv", "t3code-resource-monitor-{version}-vendor-staging.drv", "t3code-resource-monitor-{version}-vendor.drv"],
-            Nightlies: true),
+            Nightlies: true, DependsOn: ["opencode"]),
         // OpenCode 2.x is tagged and published to npm only; GitHub's latest release stays on 1.x.
-        ["opencode"] = new("anomalyco", "opencode", "op", ["package.nix"], [], Npm: "@opencode/cli", FixedOutputs: ["opencode-node_modules-{version}.drv"]),
+        ["opencode"] = new("anomalyco", "opencode", "op", ["package.nix"], [], Npm: "@opencode/cli",
+            FixedOutputs: ["opencode-bun-deps-{version}.drv", "opencode-node_modules-{version}.drv"]),
         ["pince"] = new("korcankaraokcu", "PINCE", "", [], []),
         // Google publishes Antigravity's prebuilt releases on its own feeds; the nixpkgs recipe is inherited as it is.
         ["antigravity-cli"] = new("", "", "", [], [], Feed: new(
@@ -474,7 +478,8 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
                 .ConfigureAwait(false);
         }
         else if (name == "opencode")
-            candidate["nodeHash"] = await DiscoverHashAsync(DisplayText.Of("stored_hash_opencode_node_modules"), $"({expr}).node_modules", env, run).ConfigureAwait(false);
+            candidate["nodeHash"] = await DiscoverHashAsync(DisplayText.Of("stored_hash_opencode_node_modules"),
+                $"let d = {expr}; in if d ? bunDeps then d.bunDeps else d.node_modules", env, run).ConfigureAwait(false);
         SaveJson(pinPath, candidate);
         await run(new Command
         {

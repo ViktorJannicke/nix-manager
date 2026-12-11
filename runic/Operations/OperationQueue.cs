@@ -54,6 +54,16 @@ public sealed partial class OperationService
         }
     }
 
+    public bool Idle
+    {
+        get
+        {
+            // Checked under _queueGate so Advance() cannot start an operation and remove its queue entry
+            // between reading Busy and reading Pending.
+            lock (_queueGate) return !Busy && !Pending;
+        }
+    }
+
     public Submission Submit(Request request)
     {
         // Refused now rather than when its turn comes; the request is resolved and planned again when it starts.
@@ -153,11 +163,19 @@ public sealed partial class OperationService
 
     public async Task IdleAsync()
     {
-        while (Busy || Pending)
+        while (true)
         {
-            if (Busy) await WaitAsync().ConfigureAwait(false);
+            Task<Operation?>? running = null;
+            bool pending;
+            lock (_queueGate)
+            {
+                if (Busy) running = WaitAsync();
+                pending = Pending;
+            }
+            if (running is not null) await running.ConfigureAwait(false);
             // Waiting for another process's operation, which the queue tries again after.
-            else await Task.Delay(TimeSpan.FromMilliseconds(250)).ConfigureAwait(false);
+            else if (pending) await Task.Delay(TimeSpan.FromMilliseconds(250)).ConfigureAwait(false);
+            else return;
         }
     }
 
