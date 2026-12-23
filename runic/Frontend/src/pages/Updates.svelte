@@ -46,6 +46,7 @@
     pince: "PINCE",
     "antigravity-cli": "Antigravity CLI",
     "antigravity-hub": "Antigravity",
+    boat: "Boat",
   };
   const pinName = (name: string) => pins[name] ?? name;
   const pinAction = (name: string) => `${name}-update` as Action;

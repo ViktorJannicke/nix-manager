@@ -76,6 +76,7 @@ const actionLabels: Record<string, () => string> = {
   "pince-update": m.stored_update_pince,
   "antigravity-cli-update": m.stored_update_antigravity_cli,
   "antigravity-hub-update": m.stored_update_antigravity,
+  "boat-update": m.stored_update_boat,
   "review-build": m.stored_prepare_changes,
   "review-apply": m.stored_apply_changes,
 };

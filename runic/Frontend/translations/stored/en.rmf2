@@ -16,6 +16,7 @@ update_opencode = Update OpenCode
 update_pince = Update PINCE
 update_antigravity_cli = Update Antigravity CLI
 update_antigravity = Update Antigravity
+update_boat = Update Boat
 prepare_changes = Prepare changes
 apply_changes = Apply changes
 create_the_folder_for_home_generations = Create the folder for home generations
@@ -675,6 +676,8 @@ newest_release_not_a_version = The newest release of {$name} is not an X.Y.Z ver
 release_manifest_not_valid_json = The release manifest of {$name} is not valid JSON: {$reason}
 release_manifest_names_no_download = The release manifest of {$name} {$version} names no download.
 release_download_names_no_build = The download of {$name} {$version} does not name its build: {$url}
+release_redirect_missing = The download redirect of {$name} returned HTTP {$status} without a Location header.
+release_redirect_names_no_version = The download redirect of {$name} does not name a version: {$url}
 versions_not_comparable = Expected X.Y.Z or X.Y.Z-nightly.YYYYMMDD.N versions: {$first}, {$second}
 @param $reason - Why checking the package failed
 package_check_failed = {$name}: {$reason}

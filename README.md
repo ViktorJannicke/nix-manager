@@ -585,6 +585,11 @@ and builds the candidate for the request's host. These pins inherit nixpkgs'
 recipe unchanged and hold no dependency hashes, so they record no `nixpkgsRev`
 and input updates do not revalidate them.
 
+Boat (`boat-update`) is likewise a prebuilt release whose download endpoint
+redirects to a versioned GitHub release asset. Its pin holds `version` and
+`hashes` per configured host system (with no `buildId` and no `nixpkgsRev`);
+because nixpkgs does not ship Boat, the updater skips the locked-nixpkgs check.
+
 The channel is switched with `nix-manager t3code-update --channel stable` (or
 `nightly`), or with the channel selector of the pinned package on the Updates
 page; only T3 Code publishes nightlies. When the newest release on the new

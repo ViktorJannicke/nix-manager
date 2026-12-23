@@ -19,7 +19,7 @@ public interface IUpdateChecker
 /// <param name="Status">The HTTP status code.</param>
 /// <param name="Reason">The status text, such as <c>Not Found</c>.</param>
 /// <param name="MediaType">The <c>Content-Type</c> media type, such as <c>image/png</c>.</param>
-public sealed record NetworkResponse(int Status, string Reason, string? MediaType, byte[] Body)
+public sealed record NetworkResponse(int Status, string Reason, string? MediaType, byte[] Body, string? Location = null)
 {
     public bool Ok => Status is >= 200 and < 300;
 }
@@ -71,7 +71,8 @@ public sealed class HttpNetwork(HttpClient? client = null) : INetwork
             request.Headers.UserAgent.ParseAdd("nix-manager");
             using var response = await (followRedirects ? _downloads : _direct).Value.SendAsync(request, cancellationToken).ConfigureAwait(false);
             var body = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
-            return new NetworkResponse((int)response.StatusCode, response.ReasonPhrase ?? "", response.Content.Headers.ContentType?.MediaType, body);
+            return new NetworkResponse((int)response.StatusCode, response.ReasonPhrase ?? "", response.Content.Headers.ContentType?.MediaType, body,
+                response.Headers.Location?.OriginalString);
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
         {
@@ -324,11 +325,24 @@ public sealed partial class UpdateChecker(INetwork network, TimeProvider? clock 
     }
 
     /// <summary>
-    /// The newest release <paramref name="feed"/> names, which must be X.Y.Z, and the build ID that follows the version
-    /// in its download URL (<c>…/VERSION-BUILD/…</c>); a release's downloads share one build ID across systems.
+    /// The newest release <paramref name="feed"/> names, which must be X.Y.Z, and (for URLs that embed one) the build
+    /// ID that follows the version (<c>…/VERSION-BUILD/…</c>); a release's downloads share one build ID across systems.
     /// </summary>
     internal static async Task<FeedRelease> FeedLatestAsync(INetwork network, string name, ReleaseFeed feed, CancellationToken cancellationToken)
     {
+        if (feed.Format == ReleaseFeedFormat.Redirect)
+        {
+            var response = await network.GetAsync(feed.Url, followRedirects: false, cancellationToken).ConfigureAwait(false);
+            if (response.Status is not (>= 300 and < 400) || string.IsNullOrWhiteSpace(response.Location))
+                throw new ManagerException(DisplayText.Of("stored_release_redirect_missing",
+                    ("name", name), ("status", response.Status.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+            var match = Regex.Match(response.Location, feed.VersionPattern!, RegexOptions.CultureInvariant);
+            if (!match.Success)
+                throw new ManagerException(DisplayText.Of("stored_release_redirect_names_no_version", ("name", name), ("url", response.Location)));
+            var redirectVersion = match.Groups[1].Value;
+            CheckFeedVersion(name, redirectVersion);
+            return new FeedRelease(redirectVersion);
+        }
         var raw = await network.TextAsync(feed.Url, cancellationToken).ConfigureAwait(false);
         string version;
         string? url;
