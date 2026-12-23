@@ -7,7 +7,7 @@ using NixManager.Updates;
 
 namespace NixManager.Tests;
 
-internal sealed class ReleaseNetwork(Func<string, string> answer) : INetwork
+internal sealed class ReleaseNetwork(Func<string, string> answer, Func<string, bool, NetworkResponse>? get = null) : INetwork
 {
     public List<string> Urls { get; } = [];
 
@@ -17,8 +17,13 @@ internal sealed class ReleaseNetwork(Func<string, string> answer) : INetwork
         return Task.FromResult(answer(url));
     }
 
-    public Task<NetworkResponse> GetAsync(string url, bool followRedirects, CancellationToken cancellationToken) =>
-        throw new NotSupportedException(url);
+    public Task<NetworkResponse> GetAsync(string url, bool followRedirects, CancellationToken cancellationToken)
+    {
+        lock (Urls) Urls.Add(url);
+        return get is not null
+            ? Task.FromResult(get(url, followRedirects))
+            : throw new NotSupportedException(url);
+    }
 }
 
 /// <summary>The package pin updaters with a fake network and runner.</summary>
@@ -128,7 +133,14 @@ public sealed class PackageUpdaterTests : IDisposable
             else throw new InvalidOperationException($"Unhandled fixture command: {args}");
             return Task.FromResult(new CommandResult(code, stdout, stderr));
         }
-        var network = new ReleaseNetwork(url => options.Fail == "network" ? throw new ManagerException(DisplayText.Plain("Network failed")) : Release(url));
+        var network = new ReleaseNetwork(
+            url => options.Fail == "network" ? throw new ManagerException(DisplayText.Plain("Network failed")) : Release(url),
+            (url, followRedirects) =>
+            {
+                if (options.Fail == "network") throw new ManagerException(DisplayText.Plain("Network failed"));
+                if (followRedirects) throw new InvalidOperationException($"Expected followRedirects=false for {url}");
+                return new NetworkResponse(302, "Found", null, [], "https://github.com/ariana-dot-dev/agent-server/releases/download/boat-cli-v0.0.38/boat-linux-x64");
+            });
         var packages = options.Blocked is null
             ? null
             : PackageUpdater.Packages.ToDictionary(pair => pair.Key, pair => pair.Value with { BlockedVersions = options.Blocked });
@@ -142,7 +154,7 @@ public sealed class PackageUpdaterTests : IDisposable
 
     private static JsonNode Pin(Harness h) => JsonNode.Parse(File.ReadAllText(h.PinFile))!;
 
-    public static IEnumerable<string> Names() => ["t3code", "opencode", "pince", "antigravity-cli", "antigravity-hub"];
+    public static IEnumerable<string> Names() => ["t3code", "opencode", "pince", "antigravity-cli", "antigravity-hub", "boat"];
 
     /// <summary>The packages whose pins hold no dependency hashes to discover.</summary>
     private static bool Prebuilt(string name) => PackageUpdater.Packages[name].Recipes.Count == 0;
@@ -280,6 +292,7 @@ public sealed class PackageUpdaterTests : IDisposable
             "t3code" => ["version", "srcHash", "nixpkgsRev", "pnpmHash", "cargoHash"],
             "opencode" => ["version", "srcHash", "nixpkgsRev", "nodeHash"],
             "pince" => ["version", "hash"],
+            "boat" => ["version", "hashes"],
             _ => ["version", "buildId", "hashes"],
         };
         await Assert.That(pin.AsObject().Select(p => p.Key).ToArray()).IsEquivalentTo(members, TUnit.Assertions.Enums.CollectionOrdering.Matching);
@@ -496,10 +509,51 @@ public sealed class PackageUpdaterTests : IDisposable
     }
 
     [Test]
+    public async Task A_redirect_feed_records_every_host_systems_download_without_nixpkgs_or_build_id()
+    {
+        var hosts = TestConfig.Create();
+        hosts = hosts with
+        {
+            Hosts = new Dictionary<string, Host>(hosts.Hosts)
+            {
+                ["arm"] = hosts.Host with { System = "aarch64-linux" },
+            },
+        };
+        var h = Create("boat", hosts: hosts);
+        await h.Run();
+        await Assert.That(Pin(h)["buildId"]).IsNull();
+        await Assert.That(Pin(h)["nixpkgsRev"]).IsNull();
+        await Assert.That(Pin(h)["hashes"]!.AsObject().Select(pair => pair.Key).ToArray())
+            .IsEquivalentTo(new[] { "x86_64-linux", "aarch64-linux" }, TUnit.Assertions.Enums.CollectionOrdering.Matching);
+        await Assert.That(h.Calls.Any(c => c.Argv[0] == "diff"
+            || string.Join(' ', c.Argv).Contains("nixpkgs.rev", StringComparison.Ordinal)
+            || string.Join(' ', c.Argv).Contains("pkgs.${builtins.getEnv", StringComparison.Ordinal))).IsFalse();
+        var fetches = h.Calls.Where(c => c.Argv[0] == "nix-prefetch-url").Select(c => c.Argv).ToList();
+        await Assert.That(fetches.Select(argv => argv[^1]).ToArray()).IsEquivalentTo(
+            new[] { "https://example.invalid/x86_64-linux.tar.gz", "https://example.invalid/aarch64-linux.tar.gz" }, TUnit.Assertions.Enums.CollectionOrdering.Matching);
+    }
+
+    [Test]
     public async Task Feeds_name_the_newest_release_and_its_build()
     {
         var cli = PackageUpdater.Packages["antigravity-cli"].Feed!;
         var hub = PackageUpdater.Packages["antigravity-hub"].Feed!;
+        var boat = PackageUpdater.Packages["boat"].Feed!;
+        var boatRedirect = new ReleaseNetwork(Release, (_, follow) =>
+        {
+            if (follow) throw new InvalidOperationException("Must not follow redirect");
+            return new NetworkResponse(302, "Found", null, [], "https://github.com/ariana-dot-dev/agent-server/releases/download/boat-cli-v1.0.180/boat-linux-x64");
+        });
+        await Assert.That(await UpdateChecker.FeedLatestAsync(boatRedirect, "boat", boat, CancellationToken.None))
+            .IsEqualTo(new FeedRelease("1.0.180"));
+        await Assert.That(boatRedirect.Urls).IsEquivalentTo(["https://boat.dev/api/boat/cli/download?platform=linux-x64&channel=prod"],
+            TUnit.Assertions.Enums.CollectionOrdering.Matching);
+        await Assert.That(() => UpdateChecker.FeedLatestAsync(new ReleaseNetwork(Release, (_, _) => new NetworkResponse(200, "OK", null, [])), "boat", boat, CancellationToken.None))
+            .Throws<ManagerException>().WithMessage("The download redirect of boat returned HTTP 200 without a Location header.");
+        await Assert.That(() => UpdateChecker.FeedLatestAsync(new ReleaseNetwork(Release, (_, _) => new NetworkResponse(302, "Found", null, [], "https://example.invalid/boat")), "boat", boat, CancellationToken.None))
+            .Throws<ManagerException>().WithMessage("The download redirect of boat does not name a version: https://example.invalid/boat");
+        await Assert.That(() => UpdateChecker.FeedLatestAsync(new ReleaseNetwork(Release, (_, _) => new NetworkResponse(302, "Found", null, [], "https://example.invalid/boat-cli-v1.0-beta/boat")), "boat", boat, CancellationToken.None))
+            .Throws<ManagerException>().WithMessage("The newest release of boat is not an X.Y.Z version: 1.0-beta");
         await Assert.That(await UpdateChecker.FeedLatestAsync(new ReleaseNetwork(Release), "antigravity-cli", cli, CancellationToken.None))
             .IsEqualTo(new FeedRelease("0.0.38", "1234"));
         await Assert.That(await UpdateChecker.FeedLatestAsync(new ReleaseNetwork(Release), "antigravity-hub", hub, CancellationToken.None))

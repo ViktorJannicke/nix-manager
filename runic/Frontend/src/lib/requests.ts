@@ -13,6 +13,7 @@ export type Action =
   | "pince-update"
   | "antigravity-cli-update"
   | "antigravity-hub-update"
+  | "boat-update"
   | "review-build"
   | "review-apply";
 export type Scope = "home" | "system" | "all";

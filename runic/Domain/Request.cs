@@ -28,12 +28,13 @@ public static class Actions
     public const string PinceUpdate = "pince-update";
     public const string AntigravityCliUpdate = "antigravity-cli-update";
     public const string AntigravityHubUpdate = "antigravity-hub-update";
+    public const string BoatUpdate = "boat-update";
     public const string Check = "check";
     public const string ReviewBuild = "review-build";
     public const string ReviewApply = "review-apply";
 
     public static readonly IReadOnlyList<string> All =
-        [Build, Switch, Boot, Rollback, Gc, T3codeUpdate, OpencodeUpdate, PinceUpdate, AntigravityCliUpdate, AntigravityHubUpdate, Check, ReviewBuild, ReviewApply];
+        [Build, Switch, Boot, Rollback, Gc, T3codeUpdate, OpencodeUpdate, PinceUpdate, AntigravityCliUpdate, AntigravityHubUpdate, BoatUpdate, Check, ReviewBuild, ReviewApply];
 
     /// <summary>The catalogue messages that name the actions.</summary>
     private static readonly IReadOnlyDictionary<string, string> LabelKeys = new Dictionary<string, string>
@@ -49,6 +50,7 @@ public static class Actions
         [PinceUpdate] = "stored_update_pince",
         [AntigravityCliUpdate] = "stored_update_antigravity_cli",
         [AntigravityHubUpdate] = "stored_update_antigravity",
+        [BoatUpdate] = "stored_update_boat",
         [ReviewBuild] = "stored_prepare_changes",
         [ReviewApply] = "stored_apply_changes",
     };

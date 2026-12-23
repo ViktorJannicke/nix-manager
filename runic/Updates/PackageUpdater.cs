@@ -48,16 +48,21 @@ public enum ReleaseFeedFormat
 
     /// <summary>An electron-builder update manifest (<c>latest-linux.yml</c>): its <c>version</c> and the <c>url</c> of its files.</summary>
     ElectronBuilder,
+
+    /// <summary>A download endpoint whose redirect <c>Location</c> header names the release version via <see cref="ReleaseFeed.VersionPattern"/>.</summary>
+    Redirect,
 }
 
-/// <summary>A release feed outside GitHub, such as Google's for Antigravity.</summary>
+/// <summary>A release feed outside GitHub, such as Google's for Antigravity or Boat's download redirect.</summary>
 /// <param name="Url">Where the newest release is named.</param>
 /// <param name="Source">The publisher, as the update check names it.</param>
 /// <param name="Changelog">The page the update check links a newer release to.</param>
-public sealed record ReleaseFeed(string Url, ReleaseFeedFormat Format, string Source, string Changelog);
+/// <param name="InNixpkgs">Whether locked nixpkgs also ships this package (so newer nixpkgs versions supersede the pin).</param>
+/// <param name="VersionPattern">For <see cref="ReleaseFeedFormat.Redirect"/>, the regex whose first group captures the version from <c>Location</c>.</param>
+public sealed record ReleaseFeed(string Url, ReleaseFeedFormat Format, string Source, string Changelog, bool InNixpkgs = true, string? VersionPattern = null);
 
-/// <summary>The newest release of a feed, with the build ID its download URLs embed after the version.</summary>
-public sealed record FeedRelease(string Version, string BuildId);
+/// <summary>The newest release of a feed, with the build ID its download URLs embed after the version when present.</summary>
+public sealed record FeedRelease(string Version, string? BuildId = null);
 
 /// <summary>
 /// Updates a package's pin in the checkout: the newest release on the
@@ -85,6 +90,10 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
         ["antigravity-hub"] = new("", "", "", [], [], Feed: new(
             "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-x64-linux.yml", ReleaseFeedFormat.ElectronBuilder,
             "antigravity.google", "https://antigravity.google/changelog")),
+        // Boat publishes prebuilt static binaries; its download endpoint redirects to the versioned GitHub release.
+        ["boat"] = new("", "", "", [], [], Feed: new(
+            "https://boat.dev/api/boat/cli/download?platform=linux-x64&channel=prod", ReleaseFeedFormat.Redirect,
+            "boat.dev", "https://docs.boat.dev/cli-reference", InNixpkgs: false, VersionPattern: @"/boat-cli-v([^/]+)/")),
     };
 
     private readonly IReadOnlyDictionary<string, PackageSource> _packages = packages ?? Packages;
@@ -439,7 +448,7 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
                 }
             }
             // A feed's download does not depend on nixpkgs, so its pin holds no nixpkgs revision to revalidate.
-            else if (p.Feed is not null) locked = await Evaluate(LockedVersionExpression).ConfigureAwait(false);
+            else if (p.Feed is { InNixpkgs: true }) locked = await Evaluate(LockedVersionExpression).ConfigureAwait(false);
             if (locked is not null)
             {
                 var lockedOrder = UpdateChecker.CompareVersions(locked, version);
@@ -452,7 +461,7 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
             }
             else if (order == 0 && !r.Force)
             {
-                log("PINCE is current.");
+                log(name == "pince" ? "PINCE is current." : $"{name} is current. Use --force to recalculate hashes.");
                 return;
             }
             if (r.DryRun)
@@ -481,7 +490,7 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
             {
                 // The recipe names each system's download; its URL is read from the candidate before the hash is known.
                 var hashes = new JsonObject();
-                candidate["buildId"] = release.BuildId;
+                if (release.BuildId is not null) candidate["buildId"] = release.BuildId;
                 candidate["hashes"] = hashes;
                 foreach (var system in PinnedSystems(config, r))
                 {

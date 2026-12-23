@@ -39,7 +39,7 @@ public static class CliArguments
     [
         "home", "system", "all", "update", "cleanup", "gc", "build", "switch", "boot", "rollback", "check",
         "t3code-update", "opencode-update", "pince-update",
-        "antigravity-cli-update", "antigravity-hub-update", "ui", "tray", "status", "history",
+        "antigravity-cli-update", "antigravity-hub-update", "boat-update", "ui", "tray", "status", "history",
     ];
 
     /// <summary>
