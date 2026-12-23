@@ -696,6 +696,15 @@ compute_the_hash = Compute {$label} hash (may take several minutes)
 hash_t3_code_pnpm_dependencies = T3 Code pnpm dependencies
 hash_t3_code_cargo_dependencies = T3 Code Cargo dependencies
 hash_opencode_node_modules = OpenCode node_modules
+@param $dependency - A git dependency identifier, such as https://github.com/anomalyco/rune#591bc51
+hash_opencode_desktop_git_dependency = OpenCode desktop git dependency {$dependency}
+inspect_opencode_desktop_git_dependencies = Inspect OpenCode desktop git dependencies
+@param $dependencies - Missing git dependency identifiers, separated by commas
+opencode_desktop_missing_extra_cargo_git = OpenCode desktop needs discovered git dependency hashes ({$dependencies}), but opencode-desktop in this flake does not accept extraCargoGit.
+opencode_desktop_hashes_missing_during_revalidation = OpenCode desktop is missing git dependency hashes ({$dependencies}). Run nix-manager opencode-update first.
+save_opencode_desktop_hashes = Save OpenCode desktop git dependency hashes
+desktop_hashes_changed_during_the_build = OpenCode desktop git dependency hashes changed during the build; refusing to overwrite them. Retry the update.
+could_not_parse_opencode_desktop_git_dependencies = Could not read OpenCode desktop git dependencies: {$reason}
 save_validated_pin = Save validated pin
 pin_changed_during_the_build = Pin changed during the build; refusing to overwrite it. Retry with the new pin.
 unknown_action = Unknown action: {$action}.

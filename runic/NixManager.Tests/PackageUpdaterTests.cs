@@ -42,10 +42,14 @@ public sealed class PackageUpdaterTests : IDisposable
         public bool Force { get; init; }
         public bool DryRun { get; init; }
         public bool ConcurrentEdit { get; init; }
+        public bool ConcurrentDesktopHashesEdit { get; init; }
         public string? Channel { get; init; }
         /// <summary>The channel the request moves the pin to.</summary>
         public string? Switch { get; init; }
         public IReadOnlyList<string>? Blocked { get; init; }
+        public IReadOnlyList<(string Key, string Id)> MissingCargoGit { get; init; } = [];
+        public bool SupportsExtraCargoGit { get; init; } = true;
+        public string? DesktopHashes { get; init; }
     }
 
     private sealed record Harness(Config Config, string Before, string PinFile, List<Command> Calls, List<string> Log, Func<Task> Run);
@@ -79,10 +83,12 @@ public sealed class PackageUpdaterTests : IDisposable
         var directory = Path.Combine(flake, "pkgs", name);
         Directory.CreateDirectory(directory);
         var pinFile = Path.Combine(directory, "source.json");
+        var desktopHashesFile = Path.Combine(directory, "desktop-hashes.json");
         var pin = new JsonObject { ["version"] = options.Current ?? "0.0.34" };
         if (options.Channel is not null) pin["channel"] = options.Channel;
         pin["nixpkgsRev"] = options.PinRev ?? Rev;
         File.WriteAllText(pinFile, pin.ToJsonString());
+        if (options.DesktopHashes is not null) File.WriteAllText(desktopHashesFile, options.DesktopHashes);
         File.WriteAllText(Path.Combine(directory, "package.nix"), "{}");
         var before = File.ReadAllText(pinFile);
         var calls = new List<Command>();
@@ -96,6 +102,12 @@ public sealed class PackageUpdaterTests : IDisposable
             if (args.Contains("nixpkgs.outPath", StringComparison.Ordinal)) stdout = flake;
             else if (args.Contains("nixpkgs.rev", StringComparison.Ordinal)) stdout = Rev;
             else if (args.Contains("pkgs.${builtins.getEnv", StringComparison.Ordinal)) stdout = options.Locked ?? "0.0.34";
+            else if (c.Argv[^1] == PackageUpdater.OpenCodeCargoGitExpression)
+                stdout = JsonSerializer.Serialize(new
+                {
+                    supportsExtraCargoGit = options.SupportsExtraCargoGit,
+                    missing = options.MissingCargoGit.Select(entry => new { key = entry.Key, id = entry.Id }),
+                });
             else if (c.Argv[0] == "diff") stdout = "recipe comparison";
             else if (c.Argv[0] == "nix-prefetch-url") stdout = "rawhash";
             else if (c.Argv[1] == "hash") stdout = Hash;
@@ -111,6 +123,7 @@ public sealed class PackageUpdaterTests : IDisposable
             {
                 if (options.Fail == "build") throw new ManagerException(DisplayText.Plain("Build failed"));
                 if (options.ConcurrentEdit) File.WriteAllText(pinFile, "a concurrent edit");
+                if (options.ConcurrentDesktopHashesEdit) File.WriteAllText(desktopHashesFile, "{\"concurrent\":\"edit\"}\n");
             }
             else throw new InvalidOperationException($"Unhandled fixture command: {args}");
             return Task.FromResult(new CommandResult(code, stdout, stderr));
@@ -364,6 +377,82 @@ public sealed class PackageUpdaterTests : IDisposable
         var fetch = pince.Calls.Single(c => c.Argv[0] == "nix-prefetch-url").Argv;
         await Assert.That(fetch).DoesNotContain("--unpack");
         await Assert.That(fetch[^1]).IsEqualTo("https://github.com/korcankaraokcu/PINCE/releases/download/v0.0.38/PINCE-x86_64.AppImage");
+    }
+
+    [Test]
+    public async Task OpenCode_discovers_missing_desktop_cargo_git_hashes_and_saves_them_sorted()
+    {
+        const string oldId = "https://github.com/anomalyco/psychoscript#8e22e3f360341c831c7483b6fa3589da310fd180";
+        const string newId = "https://github.com/anomalyco/rune#591bc516d500b169855c176a50eab40f38c11dec";
+        const string oldHash = "sha256-uTNGxrulqKNyjryYfWK0Aqg3l8W+ufcFyt++iOaTYrM=";
+        var existing = $$"""
+            {
+              "{{oldId}}": "{{oldHash}}"
+            }
+            """;
+        var h = Create("opencode", new Options
+        {
+            DesktopHashes = existing,
+            MissingCargoGit = [("1", newId)],
+        });
+        await h.Run();
+
+        var desktopHashesFile = Path.Combine(Path.GetDirectoryName(h.PinFile)!, "desktop-hashes.json");
+        var saved = JsonNode.Parse(File.ReadAllText(desktopHashesFile))!.AsObject();
+        await Assert.That(saved.Select(pair => pair.Key).ToArray())
+            .IsEquivalentTo(new[] { oldId, newId }, TUnit.Assertions.Enums.CollectionOrdering.Matching);
+        await Assert.That(saved[oldId]!.GetValue<string>()).IsEqualTo(oldHash);
+        await Assert.That(saved[newId]!.GetValue<string>()).IsEqualTo(Hash);
+        await Assert.That(File.ReadAllText(desktopHashesFile)).IsEqualTo(Nix.JsJson.Indented(saved) + "\n");
+
+        var discoveryBuilds = h.Calls.Where(c => c.AllowFailure == true && c.Argv[1] == "build").ToList();
+        await Assert.That(discoveryBuilds.Select(c => c.Argv[^1]).ToArray()).IsEquivalentTo(
+            new[]
+            {
+                $"let d = {PackageUpdater.CandidateExpression}; in if d ? bunDeps then d.bunDeps else d.node_modules",
+                $"({PackageUpdater.CandidateExpression}).passthru.updaters.cargoGit.\"1\"",
+            }, TUnit.Assertions.Enums.CollectionOrdering.Matching);
+        var finalBuild = h.Calls[^1];
+        await Assert.That(finalBuild.Env!.ContainsKey("NIX_MANAGER_OPENCODE_CARGO_GIT")).IsTrue();
+        await Assert.That(File.Exists(finalBuild.Env["NIX_MANAGER_OPENCODE_CARGO_GIT"])).IsFalse();
+        await Assert.That(h.Log).Contains($"Updated {desktopHashesFile}.");
+    }
+
+    [Test]
+    public async Task OpenCode_creates_desktop_hashes_when_absent_and_guards_missing_override_and_concurrent_edits()
+    {
+        const string newId = "https://github.com/anomalyco/rune#591bc516d500b169855c176a50eab40f38c11dec";
+        var created = Create("opencode", new Options { MissingCargoGit = [("1", newId)] });
+        await created.Run();
+        var createdFile = Path.Combine(Path.GetDirectoryName(created.PinFile)!, "desktop-hashes.json");
+        await Assert.That(JsonNode.Parse(File.ReadAllText(createdFile))![newId]!.GetValue<string>()).IsEqualTo(Hash);
+
+        var unsupported = Create("opencode", new Options { MissingCargoGit = [("1", newId)], SupportsExtraCargoGit = false });
+        await Assert.That(unsupported.Run).Throws<ManagerException>()
+            .WithMessage($"OpenCode desktop needs discovered git dependency hashes ({newId}), but opencode-desktop in this flake does not accept extraCargoGit.");
+        await Assert.That(File.ReadAllText(unsupported.PinFile)).IsEqualTo(unsupported.Before);
+
+        var concurrent = Create("opencode", new Options
+        {
+            DesktopHashes = "{}\n",
+            MissingCargoGit = [("1", newId)],
+            ConcurrentDesktopHashesEdit = true,
+        });
+        await Assert.That(concurrent.Run).Throws<ManagerException>()
+            .WithMessage("Save OpenCode desktop git dependency hashes: OpenCode desktop git dependency hashes changed during the build; refusing to overwrite them. Retry the update.");
+        var concurrentFile = Path.Combine(Path.GetDirectoryName(concurrent.PinFile)!, "desktop-hashes.json");
+        await Assert.That(File.ReadAllText(concurrentFile)).IsEqualTo("{\"concurrent\":\"edit\"}\n");
+        await Assert.That(File.ReadAllText(concurrent.PinFile)).IsEqualTo(concurrent.Before);
+
+        var failedBuild = Create("opencode", new Options
+        {
+            DesktopHashes = "{}\n",
+            MissingCargoGit = [("1", newId)],
+            Fail = "build",
+        });
+        await Assert.That(failedBuild.Run).Throws<ManagerException>();
+        await Assert.That(File.ReadAllText(Path.Combine(Path.GetDirectoryName(failedBuild.PinFile)!, "desktop-hashes.json"))).IsEqualTo("{}\n");
+        await Assert.That(File.ReadAllText(failedBuild.PinFile)).IsEqualTo(failedBuild.Before);
     }
 
     [Test]

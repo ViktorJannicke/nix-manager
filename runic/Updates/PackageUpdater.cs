@@ -110,9 +110,13 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
             pin = builtins.fromJSON (builtins.readFile (builtins.getEnv "NIX_MANAGER_PACKAGE_PIN"));
             forceOverride = true;
           };
-          opencodeDesktop = flake.packages.${system}.opencode-desktop.override {
-            opencode = candidate;
-          };
+          extraCargoGitPath = builtins.getEnv "NIX_MANAGER_OPENCODE_CARGO_GIT";
+          extraCargoGit = if extraCargoGitPath == "" then { } else builtins.fromJSON (builtins.readFile (builtins.toPath extraCargoGitPath));
+          opencodeBase = flake.packages.${system}.opencode-desktop;
+          opencodeDesktop = opencodeBase.override (
+            { opencode = candidate; }
+            // (if opencodeBase ? override && (opencodeBase.override.__functionArgs or { }) ? extraCargoGit && extraCargoGit != { } then { inherit extraCargoGit; } else { })
+          );
           t3code = flake.packages.${system}.t3code.override {
             t3code-unwrapped = candidate.unwrapped;
             t3code-resource-monitor = candidate.resourceMonitor;
@@ -120,6 +124,50 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
         in if builtins.getEnv "NIX_MANAGER_PACKAGE_NAME" == "t3code" then t3code
         else if builtins.getEnv "NIX_MANAGER_PACKAGE_NAME" == "opencode" then opencodeDesktop
         else candidate
+        """;
+
+    /// <summary>
+    /// Inspects the OpenCode desktop candidate's git cargo dependencies (<c>passthru.updaters.cargoGitMeta</c>) and
+    /// reports entries missing from upstream <c>nix/hashes.json</c> and local <c>pkgs/opencode/desktop-hashes.json</c>.
+    /// </summary>
+    public static readonly string OpenCodeCargoGitExpression = $$"""
+        let
+          flake = builtins.getFlake (builtins.getEnv "NIX_MANAGER_HOME_FLAKE");
+          system = builtins.getEnv "NIX_MANAGER_SYSTEM";
+          d = {{CandidateExpression}};
+          meta =
+            if d ? passthru && d.passthru ? updaters && d.passthru.updaters ? cargoGitMeta
+            then d.passthru.updaters.cargoGitMeta
+            else [ ];
+          known =
+            if d ? passthru && d.passthru ? desktopCargoGit
+            then d.passthru.desktopCargoGit
+            else
+              let
+                pkgs = import flake.inputs.nixpkgs { inherit system; config.allowUnfree = true; };
+                candidate = import (builtins.toPath (builtins.getEnv "NIX_MANAGER_RECIPE")) {
+                  prev = pkgs;
+                  pin = builtins.fromJSON (builtins.readFile (builtins.getEnv "NIX_MANAGER_PACKAGE_PIN"));
+                  forceOverride = true;
+                };
+                hashesPath = "${candidate.src}/nix/hashes.json";
+                upstream =
+                  if builtins.pathExists hashesPath
+                  then ((builtins.fromJSON (builtins.readFile hashesPath)).desktop.cargoGit or { })
+                  else { };
+                localPath = flake.outPath + "/pkgs/opencode/desktop-hashes.json";
+                local =
+                  if builtins.pathExists localPath
+                  then builtins.fromJSON (builtins.readFile localPath)
+                  else { };
+              in upstream // local;
+          fakeHash = "{{FakeHash}}";
+          missing = builtins.filter (entry: !(known ? ${entry.id}) || known.${entry.id} == fakeHash) meta;
+          opencodeBase = flake.packages.${system}.opencode-desktop;
+        in {
+          supportsExtraCargoGit = opencodeBase ? override && (opencodeBase.override.__functionArgs or { }) ? extraCargoGit;
+          inherit missing;
+        }
         """;
 
     /// <summary>PINCE built from the checkout's recipe and the pin under test (<c>pinceExpression</c>).</summary>
@@ -238,6 +286,62 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
             result[key] = value;
             if (key == "version") result["channel"] = channel;
         }
+        return result;
+    }
+
+    /// <summary>
+    /// Replaces <paramref name="path"/> (or creates it with mode 0644 when <paramref name="before"/> is null) with
+    /// <paramref name="value"/> unless the file changed since <paramref name="before"/>.
+    /// </summary>
+    private static void AtomicDesktopHashes(string path, string? before, JsonNode value)
+    {
+        var candidate = $"{path}.{Guid.NewGuid()}.tmp";
+        FileErrors.Attempt(DisplayText.Of("stored_save_opencode_desktop_hashes"), () =>
+        {
+            try
+            {
+                using (var stream = new FileStream(candidate, FileMode.CreateNew, FileAccess.Write))
+                using (var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false)))
+                    writer.Write(JsJson.Indented(value) + "\n");
+                if (!OperatingSystem.IsWindows())
+                {
+                    var mode = before is null
+                        ? UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead
+                        : File.GetUnixFileMode(path) & (UnixFileMode)0b111_111_111;
+                    File.SetUnixFileMode(candidate, mode);
+                }
+                if (before is null ? File.Exists(path) : !File.Exists(path) || File.ReadAllText(path) != before)
+                    throw new ManagerException(DisplayText.Of("stored_desktop_hashes_changed_during_the_build"));
+                File.Move(candidate, path, overwrite: before is not null);
+            }
+            finally
+            {
+                File.Delete(candidate);
+            }
+        }, path);
+    }
+
+    private static JsonObject ParseDesktopHashes(string? text)
+    {
+        if (text is null) return new JsonObject();
+        try
+        {
+            return JsonNode.Parse(text) as JsonObject
+                ?? throw new ManagerException(DisplayText.Of("stored_could_not_parse_opencode_desktop_git_dependencies", ("reason", "expected a JSON object")));
+        }
+        catch (JsonException e)
+        {
+            throw new ManagerException(DisplayText.Of("stored_could_not_parse_opencode_desktop_git_dependencies", ("reason", e.Message)));
+        }
+    }
+
+    private static JsonObject MergeSortedHashes(JsonObject existing, JsonObject discovered)
+    {
+        var merged = new SortedDictionary<string, JsonNode?>(StringComparer.Ordinal);
+        foreach (var (key, value) in existing) merged[key] = value?.DeepClone();
+        foreach (var (key, value) in discovered) merged[key] = value?.DeepClone();
+        var result = new JsonObject();
+        foreach (var (key, value) in merged) result[key] = value;
         return result;
     }
 
@@ -407,7 +511,17 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
                 }
                 else candidate["nodeHash"] = FakeHash;
             }
-            await ValidateAsync(name, candidate, env, run).ConfigureAwait(false);
+            var desktopHashesFile = Path.Combine(config.Flake, "pkgs", name, "desktop-hashes.json");
+            var beforeDesktopHashes = name == "opencode" && File.Exists(desktopHashesFile)
+                ? FileErrors.Attempt(DisplayText.Of("stored_read_file", ("path", desktopHashesFile)), () => File.ReadAllText(desktopHashesFile), desktopHashesFile)
+                : null;
+            var existingDesktopHashes = name == "opencode" ? ParseDesktopHashes(beforeDesktopHashes) : null;
+            var discoveredDesktopHashes = await ValidateAsync(name, candidate, env, run, isRevalidation: false).ConfigureAwait(false);
+            if (name == "opencode" && discoveredDesktopHashes.Count > 0)
+            {
+                AtomicDesktopHashes(desktopHashesFile, beforeDesktopHashes, MergeSortedHashes(existingDesktopHashes!, discoveredDesktopHashes));
+                log($"Updated {desktopHashesFile}.");
+            }
             AtomicPin(pinFile, before, candidate);
             log($"Updated {pinFile}. Apply with nix-manager home switch.");
         }
@@ -434,7 +548,7 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
         var work = FileErrors.Attempt(DisplayText.Of("stored_create_temporary_workspace"), () => Directory.CreateTempSubdirectory("nix-manager-").FullName);
         try
         {
-            await ValidateAsync(name, candidate, CandidateEnvironment(flake, name, system, work), run).ConfigureAwait(false);
+            await ValidateAsync(name, candidate, CandidateEnvironment(flake, name, system, work), run, isRevalidation: true).ConfigureAwait(false);
             return candidate;
         }
         finally
@@ -462,14 +576,18 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
     };
 
     /// <summary>
-    /// Replaces the fake dependency hashes of <paramref name="candidate"/> with the ones Nix reports, then builds the
-    /// whole candidate; a pin is only saved after this succeeds.
+    /// Replaces the fake dependency hashes of <paramref name="candidate"/> with the ones Nix reports, discovers any
+    /// missing OpenCode desktop git cargo dependency hashes, then builds the whole candidate; a pin is only saved after
+    /// this succeeds. Returns any newly discovered OpenCode desktop <c>cargoGit</c> entries.
     /// </summary>
-    private static async Task ValidateAsync(string name, JsonObject candidate, IReadOnlyDictionary<string, string> env, Func<Command, Task<CommandResult>> run)
+    private static async Task<JsonObject> ValidateAsync(string name, JsonObject candidate, IReadOnlyDictionary<string, string> env,
+        Func<Command, Task<CommandResult>> run, bool isRevalidation)
     {
         var pinPath = env["NIX_MANAGER_PACKAGE_PIN"];
         SaveJson(pinPath, candidate);
         var expr = name == "pince" ? PinceExpression : CandidateExpression;
+        var buildEnv = env;
+        var discoveredCargoGit = new JsonObject();
         if (name == "t3code")
         {
             candidate["pnpmHash"] = await DiscoverHashAsync(DisplayText.Of("stored_hash_t3_code_pnpm_dependencies"), $"({expr}).unwrapped.pnpmDeps", env, run).ConfigureAwait(false);
@@ -478,15 +596,79 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
                 .ConfigureAwait(false);
         }
         else if (name == "opencode")
+        {
             candidate["nodeHash"] = await DiscoverHashAsync(DisplayText.Of("stored_hash_opencode_node_modules"),
                 $"let d = {expr}; in if d ? bunDeps then d.bunDeps else d.node_modules", env, run).ConfigureAwait(false);
+            SaveJson(pinPath, candidate);
+            discoveredCargoGit = await DiscoverOpenCodeCargoGitAsync(env, run, isRevalidation).ConfigureAwait(false);
+            if (discoveredCargoGit.Count > 0)
+            {
+                var cargoGitPath = Path.Combine(Path.GetDirectoryName(pinPath)!, "desktop-hashes.json");
+                SaveJson(cargoGitPath, discoveredCargoGit);
+                buildEnv = new Dictionary<string, string>(env) { ["NIX_MANAGER_OPENCODE_CARGO_GIT"] = cargoGitPath };
+            }
+        }
         SaveJson(pinPath, candidate);
         await run(new Command
         {
             Label = DisplayText.Of("stored_build_before_saving_pin", ("name", name), ("version", candidate["version"]!.GetValue<string>())),
             Argv = ["nix", "build", "--no-link", "--impure", "--print-build-logs", "--expr", expr],
-            Env = env,
+            Env = buildEnv,
         }).ConfigureAwait(false);
+        return discoveredCargoGit;
+    }
+
+    private static async Task<JsonObject> DiscoverOpenCodeCargoGitAsync(IReadOnlyDictionary<string, string> env, Func<Command, Task<CommandResult>> run,
+        bool isRevalidation)
+    {
+        var raw = (await run(new Command
+        {
+            Label = DisplayText.Of("stored_inspect_opencode_desktop_git_dependencies"),
+            Argv = ["nix", "eval", "--json", "--impure", "--expr", OpenCodeCargoGitExpression],
+            Env = env,
+            Quiet = true,
+        }).ConfigureAwait(false)).Stdout.Trim();
+        var (supportsExtraCargoGit, missing) = ParseOpenCodeCargoGit(raw);
+        if (missing.Count == 0) return new JsonObject();
+        var dependencies = string.Join(", ", missing.Select(entry => entry.Id));
+        if (isRevalidation)
+            throw new ManagerException(DisplayText.Of("stored_opencode_desktop_hashes_missing_during_revalidation", ("dependencies", dependencies)));
+        if (!supportsExtraCargoGit)
+            throw new ManagerException(DisplayText.Of("stored_opencode_desktop_missing_extra_cargo_git", ("dependencies", dependencies)));
+        var discovered = new JsonObject();
+        foreach (var (key, id) in missing)
+            discovered[id] = await DiscoverHashAsync(DisplayText.Of("stored_hash_opencode_desktop_git_dependency", ("dependency", id)),
+                $"({CandidateExpression}).passthru.updaters.cargoGit.{NixText.Attr(key)}", env, run).ConfigureAwait(false);
+        return discovered;
+    }
+
+    private static (bool SupportsExtraCargoGit, List<(string Key, string Id)> Missing) ParseOpenCodeCargoGit(string raw)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(raw);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                throw new ManagerException(DisplayText.Of("stored_could_not_parse_opencode_desktop_git_dependencies", ("reason", "expected a JSON object")));
+            var supports = root.TryGetProperty("supportsExtraCargoGit", out var supportsNode) && supportsNode.ValueKind == JsonValueKind.True;
+            var missing = new List<(string Key, string Id)>();
+            if (root.TryGetProperty("missing", out var missingNode) && missingNode.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var entry in missingNode.EnumerateArray())
+                {
+                    if (entry.ValueKind != JsonValueKind.Object
+                        || !entry.TryGetProperty("key", out var keyNode) || keyNode.ValueKind != JsonValueKind.String
+                        || !entry.TryGetProperty("id", out var idNode) || idNode.ValueKind != JsonValueKind.String)
+                        throw new ManagerException(DisplayText.Of("stored_could_not_parse_opencode_desktop_git_dependencies", ("reason", "invalid missing entry")));
+                    missing.Add((keyNode.GetString()!, idNode.GetString()!));
+                }
+            }
+            return (supports, missing);
+        }
+        catch (JsonException e)
+        {
+            throw new ManagerException(DisplayText.Of("stored_could_not_parse_opencode_desktop_git_dependencies", ("reason", e.Message)));
+        }
     }
 
     private static void RemoveWorkspace(string work)
