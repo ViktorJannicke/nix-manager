@@ -42,6 +42,8 @@ internal sealed class PinNix(string flake, string home, Func<Command, bool>? fai
         if (argv.IndexOf("--output-lock-file") is var lockIndex and >= 0) File.WriteAllText(argv[lockIndex + 1], Proposed);
         else if (argv is ["nix", "flake", "prefetch", ..]) stdout = $$"""{"storePath":"{{flake}}"}""";
         else if (argv[0] == "cp") Copy(argv[^2], argv[^1]);
+        else if (argv[^1] == PackageUpdater.OpenCodeCargoGitExpression)
+            stdout = """{"supportsExtraCargoGit":true,"missing":[]}""";
         else if (argv[^1].EndsWith(".drvPath", StringComparison.Ordinal)) stdout = Evaluated;
         else if (argv[1] == "eval" && argv[^1].EndsWith(".version", StringComparison.Ordinal)) stdout = NixpkgsVersion;
         else if (argv[1] == "build" && command.AllowFailure == true)
@@ -229,6 +231,8 @@ public sealed class PinRevalidationTests : IDisposable
         Task<CommandResult> Run(Command command)
         {
             calls.Add(command);
+            if (command.Argv[^1] == PackageUpdater.OpenCodeCargoGitExpression)
+                return Task.FromResult(new CommandResult(0, """{"supportsExtraCargoGit":true,"missing":[]}""", ""));
             if (command.Argv[^1].EndsWith(".drvPath", StringComparison.Ordinal)) return Task.FromResult(new CommandResult(0, "/nix/store/expected.drv", ""));
             if (command.AllowFailure == true)
                 return Task.FromResult(new CommandResult(1, "", $"hash mismatch in fixed-output derivation '/nix/store/expected.drv':\n  got: {PinNix.Hash}"));
@@ -255,6 +259,25 @@ public sealed class PinRevalidationTests : IDisposable
         foreach (var field in name == "opencode" ? new[] { "nodeHash" } : ["pnpmHash", "cargoHash"])
             await Assert.That(revalidated[field]!.GetValue<string>()).IsEqualTo(PinNix.Hash);
         await Assert.That(revalidated.Select(pair => pair.Key)).IsEquivalentTo(before.Select(pair => pair.Key), TUnit.Assertions.Enums.CollectionOrdering.Matching);
+    }
+
+    [Test]
+    public async Task Revalidation_refuses_when_opencode_desktop_git_hashes_are_missing()
+    {
+        const string missingId = "https://github.com/anomalyco/rune#591bc516d500b169855c176a50eab40f38c11dec";
+        var copy = Directory.CreateDirectory(Path.Combine(_flake, "copy-missing")).FullName;
+        Task<CommandResult> Run(Command command)
+        {
+            if (command.Argv[^1] == PackageUpdater.OpenCodeCargoGitExpression)
+                return Task.FromResult(new CommandResult(0, $$"""{"supportsExtraCargoGit":true,"missing":[{"key":"1","id":"{{missingId}}"}]}""", ""));
+            if (command.Argv[^1].EndsWith(".drvPath", StringComparison.Ordinal)) return Task.FromResult(new CommandResult(0, "/nix/store/expected.drv", ""));
+            if (command.AllowFailure == true)
+                return Task.FromResult(new CommandResult(1, "", $"hash mismatch in fixed-output derivation '/nix/store/expected.drv':\n  got: {PinNix.Hash}"));
+            return Task.FromResult(new CommandResult(0, "", ""));
+        }
+        await Assert.That(() => PackageUpdater.RevalidateAsync(copy, "opencode", OpenCodePin, "x86_64-linux", PinNix.NewRev, Run))
+            .Throws<ManagerException>()
+            .WithMessage($"OpenCode desktop is missing git dependency hashes ({missingId}). Run nix-manager opencode-update first.");
     }
 
     [Test]
