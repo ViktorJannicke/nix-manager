@@ -81,7 +81,8 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
             Nightlies: true, DependsOn: ["opencode"]),
         // OpenCode 2.x is tagged and published to npm only; GitHub's latest release stays on 1.x.
         ["opencode"] = new("anomalyco", "opencode", "op", ["package.nix"], [], Npm: "@opencode/cli",
-            FixedOutputs: ["opencode-bun-deps-{version}.drv", "opencode-node_modules-{version}.drv"]),
+            FixedOutputs: ["opencode-bun-deps-{version}.drv", "opencode-node_modules-{version}.drv",
+                "opencode-desktop-{version}-vendor-staging.drv", "opencode-desktop-{version}-vendor.drv"]),
         ["pince"] = new("korcankaraokcu", "PINCE", "", [], []),
         // Google publishes Antigravity's prebuilt releases on its own feeds; the nixpkgs recipe is inherited as it is.
         ["antigravity-cli"] = new("", "", "", [], [], Feed: new(
@@ -136,18 +137,17 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
         """;
 
     /// <summary>
-    /// Inspects the OpenCode desktop candidate's git cargo dependencies (<c>passthru.updaters.cargoGitMeta</c>) and
-    /// reports entries missing from upstream <c>nix/hashes.json</c> and local <c>pkgs/opencode/desktop-hashes.json</c>.
+    /// Inspects the OpenCode desktop candidate's Cargo dependencies: either upstream <c>nix/desktop.nix</c> git cargo
+    /// entries (<c>passthru.updaters.cargoGitMeta</c>) missing from upstream <c>nix/hashes.json</c> and local
+    /// <c>pkgs/opencode/desktop-hashes.json</c>, or a nixpkgs <c>fetchCargoVendor</c> hash (<c>cargoDeps.vendorStaging</c>).
     /// </summary>
     public static readonly string OpenCodeCargoGitExpression = $$"""
         let
           flake = builtins.getFlake (builtins.getEnv "NIX_MANAGER_HOME_FLAKE");
           system = builtins.getEnv "NIX_MANAGER_SYSTEM";
           d = {{CandidateExpression}};
-          meta =
-            if d ? passthru && d.passthru ? updaters && d.passthru.updaters ? cargoGitMeta
-            then d.passthru.updaters.cargoGitMeta
-            else [ ];
+          hasCargoGitMeta = d ? passthru && d.passthru ? updaters && d.passthru.updaters ? cargoGitMeta;
+          meta = if hasCargoGitMeta then d.passthru.updaters.cargoGitMeta else [ ];
           known =
             if d ? passthru && d.passthru ? desktopCargoGit
             then d.passthru.desktopCargoGit
@@ -173,8 +173,11 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
           fakeHash = "{{FakeHash}}";
           missing = builtins.filter (entry: !(known ? ${entry.id}) || known.${entry.id} == fakeHash) meta;
           opencodeBase = flake.packages.${system}.opencode-desktop;
+          fnArgs = if opencodeBase ? override then (opencodeBase.override.__functionArgs or { }) else { };
         in {
-          supportsExtraCargoGit = opencodeBase ? override && (opencodeBase.override.__functionArgs or { }) ? extraCargoGit;
+          supportsExtraCargoGit = fnArgs ? extraCargoGit;
+          supportsDesktopCargoHash = fnArgs ? desktopCargoHash;
+          hasCargoVendor = !hasCargoGitMeta && d ? cargoDeps && d.cargoDeps ? vendorStaging;
           inherit missing;
         }
         """;
@@ -609,12 +612,26 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
             candidate["nodeHash"] = await DiscoverHashAsync(DisplayText.Of("stored_hash_opencode_node_modules"),
                 $"let d = {expr}; in if d ? bunDeps then d.bunDeps else d.node_modules", env, run).ConfigureAwait(false);
             SaveJson(pinPath, candidate);
-            discoveredCargoGit = await DiscoverOpenCodeCargoGitAsync(env, run, isRevalidation).ConfigureAwait(false);
-            if (discoveredCargoGit.Count > 0)
+            var (cargoGit, hasCargoVendor, supportsDesktopCargoHash) = await InspectAndDiscoverOpenCodeDesktopAsync(env, run, isRevalidation).ConfigureAwait(false);
+            discoveredCargoGit = cargoGit;
+            if (hasCargoVendor)
             {
-                var cargoGitPath = Path.Combine(Path.GetDirectoryName(pinPath)!, "desktop-hashes.json");
-                SaveJson(cargoGitPath, discoveredCargoGit);
-                buildEnv = new Dictionary<string, string>(env) { ["NIX_MANAGER_OPENCODE_CARGO_GIT"] = cargoGitPath };
+                if (!supportsDesktopCargoHash)
+                    throw new ManagerException(DisplayText.Of("stored_opencode_desktop_missing_cargo_hash"));
+                candidate["desktopCargoHash"] = FakeHash;
+                SaveJson(pinPath, candidate);
+                candidate["desktopCargoHash"] = await DiscoverHashAsync(DisplayText.Of("stored_hash_opencode_desktop_cargo_dependencies"),
+                    $"({expr}).cargoDeps.vendorStaging", env, run).ConfigureAwait(false);
+            }
+            else
+            {
+                candidate.Remove("desktopCargoHash");
+                if (discoveredCargoGit.Count > 0)
+                {
+                    var cargoGitPath = Path.Combine(Path.GetDirectoryName(pinPath)!, "desktop-hashes.json");
+                    SaveJson(cargoGitPath, discoveredCargoGit);
+                    buildEnv = new Dictionary<string, string>(env) { ["NIX_MANAGER_OPENCODE_CARGO_GIT"] = cargoGitPath };
+                }
             }
         }
         SaveJson(pinPath, candidate);
@@ -627,8 +644,8 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
         return discoveredCargoGit;
     }
 
-    private static async Task<JsonObject> DiscoverOpenCodeCargoGitAsync(IReadOnlyDictionary<string, string> env, Func<Command, Task<CommandResult>> run,
-        bool isRevalidation)
+    private static async Task<(JsonObject DiscoveredCargoGit, bool HasCargoVendor, bool SupportsDesktopCargoHash)> InspectAndDiscoverOpenCodeDesktopAsync(
+        IReadOnlyDictionary<string, string> env, Func<Command, Task<CommandResult>> run, bool isRevalidation)
     {
         var raw = (await run(new Command
         {
@@ -637,8 +654,9 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
             Env = env,
             Quiet = true,
         }).ConfigureAwait(false)).Stdout.Trim();
-        var (supportsExtraCargoGit, missing) = ParseOpenCodeCargoGit(raw);
-        if (missing.Count == 0) return new JsonObject();
+        var (supportsExtraCargoGit, supportsDesktopCargoHash, hasCargoVendor, missing) = ParseOpenCodeCargoGit(raw);
+        if (hasCargoVendor) return (new JsonObject(), true, supportsDesktopCargoHash);
+        if (missing.Count == 0) return (new JsonObject(), false, supportsDesktopCargoHash);
         var dependencies = string.Join(", ", missing.Select(entry => entry.Id));
         if (isRevalidation)
             throw new ManagerException(DisplayText.Of("stored_opencode_desktop_hashes_missing_during_revalidation", ("dependencies", dependencies)));
@@ -648,10 +666,10 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
         foreach (var (key, id) in missing)
             discovered[id] = await DiscoverHashAsync(DisplayText.Of("stored_hash_opencode_desktop_git_dependency", ("dependency", id)),
                 $"({CandidateExpression}).passthru.updaters.cargoGit.{NixText.Attr(key)}", env, run).ConfigureAwait(false);
-        return discovered;
+        return (discovered, false, supportsDesktopCargoHash);
     }
 
-    private static (bool SupportsExtraCargoGit, List<(string Key, string Id)> Missing) ParseOpenCodeCargoGit(string raw)
+    private static (bool SupportsExtraCargoGit, bool SupportsDesktopCargoHash, bool HasCargoVendor, List<(string Key, string Id)> Missing) ParseOpenCodeCargoGit(string raw)
     {
         try
         {
@@ -660,6 +678,8 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
             if (root.ValueKind != JsonValueKind.Object)
                 throw new ManagerException(DisplayText.Of("stored_could_not_parse_opencode_desktop_git_dependencies", ("reason", "expected a JSON object")));
             var supports = root.TryGetProperty("supportsExtraCargoGit", out var supportsNode) && supportsNode.ValueKind == JsonValueKind.True;
+            var supportsCargoHash = root.TryGetProperty("supportsDesktopCargoHash", out var cargoHashNode) && cargoHashNode.ValueKind == JsonValueKind.True;
+            var hasCargoVendor = root.TryGetProperty("hasCargoVendor", out var vendorNode) && vendorNode.ValueKind == JsonValueKind.True;
             var missing = new List<(string Key, string Id)>();
             if (root.TryGetProperty("missing", out var missingNode) && missingNode.ValueKind == JsonValueKind.Array)
             {
@@ -672,7 +692,7 @@ public sealed partial class PackageUpdater(INetwork network, IReadOnlyDictionary
                     missing.Add((keyNode.GetString()!, idNode.GetString()!));
                 }
             }
-            return (supports, missing);
+            return (supports, supportsCargoHash, hasCargoVendor, missing);
         }
         catch (JsonException e)
         {

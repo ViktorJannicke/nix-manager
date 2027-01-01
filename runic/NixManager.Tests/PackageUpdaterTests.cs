@@ -54,6 +54,8 @@ public sealed class PackageUpdaterTests : IDisposable
         public IReadOnlyList<string>? Blocked { get; init; }
         public IReadOnlyList<(string Key, string Id)> MissingCargoGit { get; init; } = [];
         public bool SupportsExtraCargoGit { get; init; } = true;
+        public bool SupportsDesktopCargoHash { get; init; } = true;
+        public bool HasCargoVendor { get; init; }
         public string? DesktopHashes { get; init; }
     }
 
@@ -111,6 +113,8 @@ public sealed class PackageUpdaterTests : IDisposable
                 stdout = JsonSerializer.Serialize(new
                 {
                     supportsExtraCargoGit = options.SupportsExtraCargoGit,
+                    supportsDesktopCargoHash = options.SupportsDesktopCargoHash,
+                    hasCargoVendor = options.HasCargoVendor,
                     missing = options.MissingCargoGit.Select(entry => new { key = entry.Key, id = entry.Id }),
                 });
             else if (c.Argv[0] == "diff") stdout = "recipe comparison";
@@ -466,6 +470,39 @@ public sealed class PackageUpdaterTests : IDisposable
         await Assert.That(failedBuild.Run).Throws<ManagerException>();
         await Assert.That(File.ReadAllText(Path.Combine(Path.GetDirectoryName(failedBuild.PinFile)!, "desktop-hashes.json"))).IsEqualTo("{}\n");
         await Assert.That(File.ReadAllText(failedBuild.PinFile)).IsEqualTo(failedBuild.Before);
+    }
+
+    [Test]
+    public async Task OpenCode_discovers_desktop_cargo_vendor_hash_when_nixpkgs_uses_fetchCargoVendor()
+    {
+        var h = Create("opencode", new Options { HasCargoVendor = true });
+        await h.Run();
+
+        var pin = Pin(h);
+        await Assert.That(pin.AsObject().Select(p => p.Key).ToArray()).IsEquivalentTo(
+            new[] { "version", "srcHash", "nixpkgsRev", "nodeHash", "desktopCargoHash" },
+            TUnit.Assertions.Enums.CollectionOrdering.Matching);
+        await Assert.That(pin["desktopCargoHash"]!.GetValue<string>()).IsEqualTo(Hash);
+        await Assert.That(File.Exists(Path.Combine(Path.GetDirectoryName(h.PinFile)!, "desktop-hashes.json"))).IsFalse();
+
+        var discoveryBuilds = h.Calls.Where(c => c.AllowFailure == true && c.Argv[1] == "build").ToList();
+        await Assert.That(discoveryBuilds.Select(c => c.Argv[^1]).ToArray()).IsEquivalentTo(
+            new[]
+            {
+                $"let d = {PackageUpdater.CandidateExpression}; in if d ? bunDeps then d.bunDeps else d.node_modules",
+                $"({PackageUpdater.CandidateExpression}).cargoDeps.vendorStaging",
+            }, TUnit.Assertions.Enums.CollectionOrdering.Matching);
+        await Assert.That(discoveryBuilds[1].Label.English)
+            .IsEqualTo("Compute OpenCode desktop Cargo dependencies hash (may take several minutes)");
+
+        var unsupported = Create("opencode", new Options { HasCargoVendor = true, SupportsDesktopCargoHash = false });
+        await Assert.That(unsupported.Run).Throws<ManagerException>()
+            .WithMessage("OpenCode desktop uses a nixpkgs Cargo vendor hash, but opencode-desktop in this flake does not accept desktopCargoHash.");
+        await Assert.That(File.ReadAllText(unsupported.PinFile)).IsEqualTo(unsupported.Before);
+
+        var failed = Create("opencode", new Options { HasCargoVendor = true, Fail = "build" });
+        await Assert.That(failed.Run).Throws<ManagerException>();
+        await Assert.That(File.ReadAllText(failed.PinFile)).IsEqualTo(failed.Before);
     }
 
     [Test]
