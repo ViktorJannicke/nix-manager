@@ -208,6 +208,10 @@ public sealed class PinRevalidationTests : IDisposable
             $"hash mismatch in fixed-output derivation '/nix/store/{new string('x', 32)}-t3code-resource-monitor-0.1.2-nightly.20261021.3473-vendor-staging.drv':", pins))
             .IsEqualTo("t3code");
         // nixpkgs' own OpenCode, another version, and other derivations are not the pin's.
+        await Assert.That(PinRevalidation.MismatchedPin(
+            $"hash mismatch in fixed-output derivation '/nix/store/{new string('x', 32)}-opencode-desktop-2.1.2-vendor-staging.drv':", pins)).IsEqualTo("opencode");
+        await Assert.That(PinRevalidation.MismatchedPin(
+            $"hash mismatch in fixed-output derivation '/nix/store/{new string('x', 32)}-opencode-desktop-2.1.2-vendor.drv':", pins)).IsEqualTo("opencode");
         await Assert.That(PinRevalidation.MismatchedPin(IssueLog.Replace("node_modules-2.1.2", "node_modules-2.1.1", StringComparison.Ordinal), pins)).IsNull();
         await Assert.That(PinRevalidation.MismatchedPin(IssueLog.Replace("node_modules-2.1.2", "bun-deps-2.1.1", StringComparison.Ordinal), pins)).IsNull();
         await Assert.That(PinRevalidation.MismatchedPin($"hash mismatch in fixed-output derivation '/nix/store/{new string('x', 32)}-source.drv':", pins)).IsNull();
@@ -278,6 +282,39 @@ public sealed class PinRevalidationTests : IDisposable
         await Assert.That(() => PackageUpdater.RevalidateAsync(copy, "opencode", OpenCodePin, "x86_64-linux", PinNix.NewRev, Run))
             .Throws<ManagerException>()
             .WithMessage($"OpenCode desktop is missing git dependency hashes ({missingId}). Run nix-manager opencode-update first.");
+    }
+
+    [Test]
+    public async Task Revalidation_rediscovers_or_drops_opencode_desktop_cargo_hash()
+    {
+        var copy = Directory.CreateDirectory(Path.Combine(_flake, "copy-vendor")).FullName;
+        var withVendor = $$"""
+            {
+              "version": "2.7.0",
+              "srcHash": "sha256-src",
+              "nixpkgsRev": "{{PinNix.OldRev}}",
+              "nodeHash": "sha256-old",
+              "desktopCargoHash": "sha256-old-cargo"
+            }
+            """;
+        Task<CommandResult> RunVendor(bool hasCargoVendor, Command command)
+        {
+            if (command.Argv[^1] == PackageUpdater.OpenCodeCargoGitExpression)
+                return Task.FromResult(new CommandResult(0,
+                    $$"""{"supportsExtraCargoGit":true,"supportsDesktopCargoHash":true,"hasCargoVendor":{{(hasCargoVendor ? "true" : "false")}},"missing":[]}""", ""));
+            if (command.Argv[^1].EndsWith(".drvPath", StringComparison.Ordinal))
+                return Task.FromResult(new CommandResult(0, "/nix/store/expected.drv", ""));
+            if (command.AllowFailure == true)
+                return Task.FromResult(new CommandResult(1, "", $"hash mismatch in fixed-output derivation '/nix/store/expected.drv':\n  got: {PinNix.Hash}"));
+            return Task.FromResult(new CommandResult(0, "", ""));
+        }
+
+        var updated = await PackageUpdater.RevalidateAsync(copy, "opencode", withVendor, "x86_64-linux", PinNix.NewRev, c => RunVendor(true, c));
+        await Assert.That(updated["desktopCargoHash"]!.GetValue<string>()).IsEqualTo(PinNix.Hash);
+        await Assert.That(updated["nodeHash"]!.GetValue<string>()).IsEqualTo(PinNix.Hash);
+
+        var dropped = await PackageUpdater.RevalidateAsync(copy, "opencode", withVendor, "x86_64-linux", PinNix.NewRev, c => RunVendor(false, c));
+        await Assert.That(dropped.ContainsKey("desktopCargoHash")).IsFalse();
     }
 
     [Test]
